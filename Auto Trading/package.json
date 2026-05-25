@@ -1,0 +1,21 @@
+{
+  "name": "auto-crypto-buy-sell",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/web",
+    "apps/api",
+    "packages/shared"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace @auto-trader/shared run build && npm --workspace @auto-trader/web run dev",
+    "dev:api": "npm --workspace @auto-trader/shared run build && npm --workspace @auto-trader/api run start:dev",
+    "build:web": "npm --workspace @auto-trader/web run build",
+    "build:api": "npm --workspace @auto-trader/api run build",
+    "test:integration": "npm --workspace @auto-trader/api run test:integration",
+    "test:smoke:postgres": "npm --workspace @auto-trader/api run test:smoke:postgres",
+    "typecheck": "npm --workspace @auto-trader/shared run build && npm --workspace @auto-trader/api run build && npm --workspace @auto-trader/web run build",
+    "infra:up": "docker compose -f infra/docker/docker-compose.yml up -d",
+    "infra:down": "docker compose -f infra/docker/docker-compose.yml down"
+  }
+}

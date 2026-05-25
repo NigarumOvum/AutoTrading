@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+*.pyo
+trading_bot.db
+*.db-wal
+*.db-shm
+.env
+trading-scheduler
+# Compiled binaries
+go-trader
+logs/
+.venv/
+scheduler/config.json
+scheduler/state.json
+scheduler/state.db
+.worktrees/
+.claude/
+local/
+
+# macOS
+.DS_Store
+architecture.md

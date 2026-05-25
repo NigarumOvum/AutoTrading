@@ -1,0 +1,374 @@
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+// SharedWalletKey identifies a shared exchange account by platform + account ID.
+// Multiple strategies that map to the same key are assumed to trade from the
+// same on-exchange wallet, so per-strategy capital must NOT be summed when
+// computing total portfolio value.
+type SharedWalletKey struct {
+	Platform string
+	Account  string
+}
+
+// WalletBalanceFetcher returns the live wallet balance for a given key.
+// Injected so tests can stub out network calls.
+//
+// NOTE: distinct from risk.go's SharedWalletBalanceFetcher (#244), which is
+// keyed by platform string and used by ClearLatchedKillSwitchSharedWallet on
+// startup. This one is keyed by SharedWalletKey (platform + account) so a
+// single platform can host multiple distinct wallets if that ever comes up.
+type WalletBalanceFetcher func(SharedWalletKey) (float64, error)
+
+// walletKeyRegistry enumerates the (platform, instrument) pairs we recognize
+// as single-on-exchange-account trading. Each entry supplies the live-mode
+// predicate and the env-var that identifies the account. Adding a new live
+// platform = append one entry; no other code in this file changes.
+//
+// NOTE: recognition via walletKeyFor does NOT imply that a live balance can be
+// fetched — that's a separate capability tracked by hasSharedWalletBalanceFetcher.
+// detectSharedWallets filters by fetcher availability so expanding this
+// registry does not regress portfolio-value math for platforms whose balance
+// fetcher is not yet implemented (phase 1a of #357).
+var walletKeyRegistry = []struct {
+	platform   string
+	instrument string // sc.Type value ("perps", "futures", "spot")
+	liveFn     func([]string) bool
+	envVar     string
+}{
+	// Hyperliquid perps live — original entry, trades from HYPERLIQUID_ACCOUNT_ADDRESS.
+	{platform: "hyperliquid", instrument: "perps", liveFn: hyperliquidIsLive, envVar: "HYPERLIQUID_ACCOUNT_ADDRESS"},
+	// OKX perps (swap) live — multi-strategy on one API key share the same
+	// margin account; OKX_API_KEY uniquely identifies the account (#357 phase 1a).
+	{platform: "okx", instrument: "perps", liveFn: okxIsLive, envVar: "OKX_API_KEY"},
+	// TopStep futures live — TOPSTEP_ACCOUNT_ID is the natural account key
+	// (#357 phase 1a).
+	{platform: "topstep", instrument: "futures", liveFn: topstepIsLive, envVar: "TOPSTEP_ACCOUNT_ID"},
+	// Robinhood crypto spot live — multi-strategy on one username share the
+	// same spot asset balance; ROBINHOOD_USERNAME identifies the account
+	// (#357 phase 1a).
+	{platform: "robinhood", instrument: "spot", liveFn: robinhoodIsLive, envVar: "ROBINHOOD_USERNAME"},
+}
+
+// walletKeyFor returns the on-exchange account key for a strategy if it trades
+// from an identifiable live wallet, otherwise (zero, false).
+//
+// Recognition is driven by walletKeyRegistry (above). The returned key is
+// suitable for:
+//   - grouping multiple strategies on the same account for per-strategy
+//     circuit-breaker close sizing (#357)
+//   - shared-wallet double-count protection in portfolio value (#243) — but
+//     only when a balance fetcher is registered, see hasSharedWalletBalanceFetcher
+//
+// Paper-mode strategies and strategies missing their account env var return
+// (zero, false) by design.
+func walletKeyFor(sc StrategyConfig) (SharedWalletKey, bool) {
+	for _, entry := range walletKeyRegistry {
+		if sc.Platform != entry.platform || sc.Type != entry.instrument {
+			continue
+		}
+		if !entry.liveFn(sc.Args) {
+			continue
+		}
+		account := os.Getenv(entry.envVar)
+		if account == "" {
+			return SharedWalletKey{}, false
+		}
+		return SharedWalletKey{Platform: entry.platform, Account: account}, true
+	}
+	return SharedWalletKey{}, false
+}
+
+// platformsWithSharedWalletBalanceFetcher lists platforms for which
+// defaultSharedWalletFetcher can return a live balance. Keep this data-driven
+// (matches walletKeyRegistry style) so enabling a new platform = one-line flip
+// alongside its fetcher wiring in the corresponding phase PR.
+//
+// TODO(#357): this is keyed on platform alone, while walletKeyRegistry is keyed
+// on (platform, instrument). That's fine today because each platform has a
+// single instrument flavor in the registry, but if a platform ever gains a
+// second flavor (e.g. OKX spot in addition to OKX swap) the fetcher-capability
+// bit will auto-enable/disable both — confirm the fetcher handles every
+// registered instrument for the platform before flipping it on.
+var platformsWithSharedWalletBalanceFetcher = map[string]bool{
+	"hyperliquid": true,
+	"okx":         true, // #360 phase 2 of #357 — fetch_okx_balance.py
+}
+
+// hasSharedWalletBalanceFetcher reports whether defaultSharedWalletFetcher can
+// return a live balance for the given platform. Platforms recognized by
+// walletKeyFor but without a fetcher are EXCLUDED from detectSharedWallets so
+// multi-strategy setups on those platforms don't cause computeTotalPortfolioValue
+// to enter fallback and freeze the portfolio peak on every cycle (#357 phase 1a
+// preserves HL-only portfolio-value behavior).
+//
+// As phase 2-4 land real balance fetchers for OKX / TopStep / Robinhood, add
+// their platform strings to platformsWithSharedWalletBalanceFetcher to enable
+// double-count protection for them.
+func hasSharedWalletBalanceFetcher(platform string) bool {
+	return platformsWithSharedWalletBalanceFetcher[platform]
+}
+
+// detectSharedWallets returns the set of shared-wallet keys that have more
+// than one strategy attached, mapped to the list of strategy IDs that share
+// the wallet. Wallets with only a single strategy are NOT included — for
+// those the existing per-strategy sum is already correct.
+//
+// Wallets on platforms without a registered balance fetcher (see
+// hasSharedWalletBalanceFetcher) are also excluded: without a real-balance
+// fetch, computeTotalPortfolioValue would use fallback every cycle and freeze
+// the peak (#357 phase 1a preserves HL-only behavior).
+// As phase 2-4 land balance fetchers for OKX / TS / RH, those platforms
+// become eligible for double-count protection automatically.
+func detectSharedWallets(strategies []StrategyConfig) map[SharedWalletKey][]string {
+	walletStrategies := make(map[SharedWalletKey][]string)
+	for _, sc := range strategies {
+		key, ok := walletKeyFor(sc)
+		if !ok {
+			continue
+		}
+		if !hasSharedWalletBalanceFetcher(key.Platform) {
+			continue
+		}
+		walletStrategies[key] = append(walletStrategies[key], sc.ID)
+	}
+	shared := make(map[SharedWalletKey][]string)
+	for k, ids := range walletStrategies {
+		if len(ids) > 1 {
+			shared[k] = ids
+		}
+	}
+	return shared
+}
+
+// defaultSharedWalletFetcher dispatches to the platform-specific balance API.
+func defaultSharedWalletFetcher(key SharedWalletKey) (float64, error) {
+	switch key.Platform {
+	case "hyperliquid":
+		return fetchHyperliquidBalance(key.Account)
+	}
+	return 0, fmt.Errorf("unsupported shared-wallet platform %q", key.Platform)
+}
+
+// fetchSharedWalletBalances fetches the live balance of every shared wallet
+// referenced by the strategy list. Performs network I/O and MUST be called
+// without holding any state lock. Wallets whose fetch fails are reported via
+// the returned error map so the caller can fall back to per-strategy sums.
+//
+// NOTE: main.go bypasses this helper and fetches clearinghouseState directly
+// so the same HTTP call can feed both the risk check and the position sync
+// (see fetchHyperliquidState). This function is retained for tests and for
+// any caller that only needs balances.
+func fetchSharedWalletBalances(
+	strategies []StrategyConfig,
+	fetcher WalletBalanceFetcher,
+) (map[SharedWalletKey]float64, map[SharedWalletKey]error) {
+	if fetcher == nil {
+		fetcher = defaultSharedWalletFetcher
+	}
+	sharedWallets := detectSharedWallets(strategies)
+	balances := make(map[SharedWalletKey]float64, len(sharedWallets))
+	errs := make(map[SharedWalletKey]error)
+	for key := range sharedWallets {
+		bal, err := fetcher(key)
+		if err != nil {
+			errs[key] = err
+			continue
+		}
+		balances[key] = bal
+	}
+	return balances, errs
+}
+
+// computeTotalPortfolioValue returns the total portfolio value across all
+// strategies, using pre-fetched real exchange balances for shared wallets so
+// the same account is not double-counted across multiple strategies (#243).
+//
+// Strategies whose wallet is shared with at least one other strategy are
+// excluded from the per-strategy sum and replaced with a single fetched
+// balance per wallet.
+//
+// Fallback: when a shared-wallet balance is missing from walletBalances (e.g.
+// transient API failure), the function sums member strategies' PortfolioValue.
+// The real-balance path still contributes the wallet once (#243); fallback has
+// no real wallet balance to de-duplicate, and each strategy carries its own
+// virtual cash/position slice. The returned usedFallback flag tells the caller
+// to skip peak ratcheting for that cycle so a network blip cannot move the
+// high-water mark.
+//
+// This function only reads state and does NOT perform network I/O — call
+// fetchSharedWalletBalances (or fetch clearinghouseState directly) first
+// without the lock, then call this under the state read lock.
+//
+// The sharedWallets parameter is pre-computed by the caller so the map is
+// built once per cycle instead of twice (detection + computation).
+func computeTotalPortfolioValue(
+	strategies []StrategyConfig,
+	state *AppState,
+	prices map[string]float64,
+	walletBalances map[SharedWalletKey]float64,
+	sharedWallets map[SharedWalletKey][]string,
+) (float64, bool) {
+	if sharedWallets == nil {
+		sharedWallets = detectSharedWallets(strategies)
+	}
+
+	// Build a quick lookup of strategy IDs that belong to a shared wallet.
+	sharedStrategyIDs := make(map[string]bool)
+	for _, ids := range sharedWallets {
+		for _, id := range ids {
+			sharedStrategyIDs[id] = true
+		}
+	}
+
+	total := 0.0
+
+	// Per-strategy sum for everything that does NOT live in a shared wallet.
+	for _, sc := range strategies {
+		if sharedStrategyIDs[sc.ID] {
+			continue
+		}
+		if s, ok := state.Strategies[sc.ID]; ok {
+			total += PortfolioValue(s, prices)
+		}
+	}
+
+	// One real-balance contribution per shared wallet. On fetch failure,
+	// sum member strategy PVs; usedFallback still freezes peak ratcheting.
+	usedFallback := false
+	for key, ids := range sharedWallets {
+		if bal, ok := walletBalances[key]; ok {
+			total += bal
+			continue
+		}
+		usedFallback = true
+		sumPV := 0.0
+		for _, id := range ids {
+			s, ok := state.Strategies[id]
+			if !ok {
+				continue
+			}
+			sumPV += PortfolioValue(s, prices)
+		}
+		fmt.Printf("[WARN] shared-wallet %s/%s: balance fetch missing, falling back to sum(member PV)=$%.2f (peak will NOT be updated this cycle)\n",
+			key.Platform, key.Account, sumPV)
+		total += sumPV
+	}
+
+	return total, usedFallback
+}
+
+// computeInitialPortfolioPeak returns the initial PortfolioRisk.PeakValue used
+// when no peak has been recorded yet. It uses real wallet balances for shared
+// wallets (#243) so the peak is not inflated by summing the same account
+// multiple times across strategies. Strategies that use capital_pct on a
+// non-shared platform fall back to the legacy "wallet balance once per
+// platform" computation (Capital / CapitalPct) so existing single-strategy
+// setups are unaffected.
+//
+// Behavioral note (for release notes): a single live HL strategy with
+// CapitalPct > 0 is NOT shared (only one strategy on the wallet) and still
+// takes the legacy Capital/CapitalPct path. Adding a second live HL strategy
+// later flips the peak init to the real on-exchange balance — usually more
+// accurate, but a visible behavior change for existing users.
+//
+// Performs network I/O for shared-wallet platforms — call from startup, not
+// from inside the hot loop.
+func computeInitialPortfolioPeak(strategies []StrategyConfig, fetcher WalletBalanceFetcher) float64 {
+	if fetcher == nil {
+		fetcher = defaultSharedWalletFetcher
+	}
+	sharedWallets := detectSharedWallets(strategies)
+	sharedStrategyIDs := make(map[string]bool)
+	for _, ids := range sharedWallets {
+		for _, id := range ids {
+			sharedStrategyIDs[id] = true
+		}
+	}
+
+	// Index strategies by ID once for fallback lookups.
+	byID := make(map[string]StrategyConfig, len(strategies))
+	for _, sc := range strategies {
+		byID[sc.ID] = sc
+	}
+
+	total := 0.0
+	walletCounted := make(map[string]bool)
+	for _, sc := range strategies {
+		if sharedStrategyIDs[sc.ID] {
+			continue // handled below via real balance fetch
+		}
+		// Legacy: capital_pct strategies derive wallet from Capital / CapitalPct
+		// and count each platform's wallet once. Preserved unchanged for
+		// non-shared setups so existing behavior is identical.
+		if sc.CapitalPct > 0 {
+			if !walletCounted[sc.Platform] {
+				total += sc.Capital / sc.CapitalPct
+				walletCounted[sc.Platform] = true
+			}
+			continue
+		}
+		total += sc.Capital
+	}
+	for key, ids := range sharedWallets {
+		bal, err := fetcher(key)
+		if err != nil {
+			fmt.Printf("[WARN] shared-wallet peak init: balance fetch failed for %s/%s: %v — falling back to summed capital\n",
+				key.Platform, key.Account, err)
+			for _, id := range ids {
+				if sc, ok := byID[id]; ok {
+					total += sc.Capital
+				}
+			}
+			continue
+		}
+		total += bal
+	}
+	return total
+}
+
+// rebaselinePortfolioPeakAfterPrune recomputes PortfolioRisk.PeakValue from the
+// per-strategy peaks of remaining strategies after one or more strategies are
+// pruned from config. Without this, the stale portfolio peak (which reflects
+// the pre-prune strategy set) can immediately latch the kill switch on the
+// first risk-check cycle since current portfolio value drops to the sum of
+// only the surviving strategies. See issue #650.
+//
+// For each surviving strategy, prefers RiskState.PeakValue (the per-strategy
+// high-water mark recorded by CheckRisk). Falls back to that strategy's
+// configured Capital when no per-strategy peak has been recorded yet
+// (cold-start or migrated state).
+//
+// The result is floored at computeInitialPortfolioPeak(remaining) so the
+// rebaseline never drops below the sum-of-capitals baseline that a fresh
+// install would use — protects against under-baseline when most surviving
+// strategies are themselves cold-started.
+func rebaselinePortfolioPeakAfterPrune(state *AppState, cfg *Config) float64 {
+	byID := make(map[string]StrategyConfig, len(cfg.Strategies))
+	for _, sc := range cfg.Strategies {
+		byID[sc.ID] = sc
+	}
+
+	sum := 0.0
+	for id, ss := range state.Strategies {
+		if ss == nil {
+			continue
+		}
+		if ss.RiskState.PeakValue > 0 {
+			sum += ss.RiskState.PeakValue
+			continue
+		}
+		if sc, ok := byID[id]; ok {
+			sum += sc.Capital
+		}
+	}
+
+	floor := computeInitialPortfolioPeak(cfg.Strategies, nil)
+	if sum < floor {
+		sum = floor
+	}
+	return sum
+}

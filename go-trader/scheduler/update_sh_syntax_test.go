@@ -1,0 +1,25 @@
+package main
+
+import (
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func TestUpdateShellScriptSyntax(t *testing.T) {
+	t.Parallel()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	schedDir := filepath.Dir(thisFile)
+	repoRoot := filepath.Join(schedDir, "..")
+	for _, name := range []string{"update.sh", "create-run-sh.sh"} {
+		script := filepath.Join(repoRoot, "scripts", name)
+		out, err := exec.Command("bash", "-n", script).CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash -n scripts/%s: %v\n%s", name, err, out)
+		}
+	}
+}

@@ -1,0 +1,685 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+)
+
+// runInspect is the `go-trader inspect <strategy-id>` subcommand: load the
+// config, find the strategy, and print its effective (post-migration,
+// post-default) shape. Built for the incident workflow in #704 — operators
+// were grep'ing for plausible-sounding field names (`take_profit_atr_mult`,
+// `tp_tiers` per-strategy) that don't exist and concluding "no TP configured"
+// from the wrong inspection path. The output names the actual fields, their
+// resolved values, and whether each was set explicitly or filled by defaults.
+func runInspect(args []string) int {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	configPath := fs.String("config", "scheduler/config.json", "Path to config file")
+	jsonOut := fs.Bool("json", false, "Emit the effective view as JSON (machine-readable)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fmt.Fprintln(os.Stderr, "inspect: missing <strategy-id>")
+		fmt.Fprintln(os.Stderr, "usage: go-trader inspect [--config <path>] [--json] <strategy-id>|--all")
+		return 2
+	}
+	target := rest[0]
+
+	cfg, err := LoadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "inspect: failed to load config %s: %v\n", *configPath, err)
+		return 1
+	}
+	explicit, err := loadStrategyExplicitKeys(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "inspect: failed to read raw config for explicit-key detection: %v\n", err)
+		return 1
+	}
+
+	var targets []StrategyConfig
+	if target == "--all" {
+		targets = append(targets, cfg.Strategies...)
+		sort.Slice(targets, func(i, j int) bool { return targets[i].ID < targets[j].ID })
+	} else {
+		for _, sc := range cfg.Strategies {
+			if sc.ID == target {
+				targets = append(targets, sc)
+				break
+			}
+		}
+		if len(targets) == 0 {
+			fmt.Fprintf(os.Stderr, "inspect: strategy %q not found in %s\n", target, *configPath)
+			return 1
+		}
+	}
+
+	if *jsonOut {
+		out := make([]map[string]interface{}, 0, len(targets))
+		for _, sc := range targets {
+			out = append(out, buildStrategyInspectionJSON(sc, explicit[sc.ID], cfg))
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(out); err != nil {
+			fmt.Fprintf(os.Stderr, "inspect: encode JSON: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	for i, sc := range targets {
+		if i > 0 {
+			fmt.Println()
+		}
+		fmt.Print(formatStrategyInspection(sc, explicit[sc.ID], cfg))
+	}
+	return 0
+}
+
+// loadStrategyExplicitKeys re-reads the raw config bytes and records which
+// JSON keys are explicitly present on each strategy entry. Used by inspect to
+// distinguish "operator wrote this value" from "LoadConfig filled it in".
+// Keyed by strategy id — entries without an id fall back to "strategy[<i>]".
+func loadStrategyExplicitKeys(path string) (map[string]map[string]bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var envelope struct {
+		Strategies []map[string]json.RawMessage `json:"strategies"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return nil, err
+	}
+	out := make(map[string]map[string]bool, len(envelope.Strategies))
+	for i, s := range envelope.Strategies {
+		id := fmt.Sprintf("strategy[%d]", i)
+		if raw, ok := s["id"]; ok {
+			var v string
+			if json.Unmarshal(raw, &v) == nil && v != "" {
+				id = v
+			}
+		}
+		keys := make(map[string]bool, len(s))
+		for k := range s {
+			keys[k] = true
+		}
+		out[id] = keys
+	}
+	return out, nil
+}
+
+// stopLossResolution summarizes which mutually-exclusive HL stop field owns
+// the effective trigger, the resolved price % (or "deferred" for ATR-based
+// stops), and whether the owner was set explicitly. Mirrors
+// EffectiveStopLossPct so display can never lie about which field is winning
+// on a hot-reload boundary.
+type stopLossResolution struct {
+	Source   string  // field name, e.g. "stop_loss_atr_mult"; "max_drawdown_pct"; "none"
+	Value    string  // human-readable value ("1.5× ATR (deferred)", "2.0% from entry", "—")
+	Explicit bool    // operator set the winning field explicitly
+	PriceTag float64 // computed price % when known (post-arming for ATR stops); 0 for deferred
+	Detail   []string
+}
+
+func resolveStopLoss(sc StrategyConfig, explicit map[string]bool) stopLossResolution {
+	if sc.Platform != "hyperliquid" || (sc.Type != "perps" && sc.Type != "manual") {
+		return stopLossResolution{Source: "n/a", Value: "—"}
+	}
+	if sc.TrailingStopATRMult != nil && *sc.TrailingStopATRMult > 0 {
+		return stopLossResolution{
+			Source:   "trailing_stop_atr_mult",
+			Value:    fmt.Sprintf("%g× ATR (trailing, deferred until EntryATR stamped)", *sc.TrailingStopATRMult),
+			Explicit: explicit["trailing_stop_atr_mult"],
+		}
+	}
+	if sc.StopLossATRMult != nil && *sc.StopLossATRMult > 0 {
+		return stopLossResolution{
+			Source:   "stop_loss_atr_mult",
+			Value:    fmt.Sprintf("%g× ATR (fixed, deferred until EntryATR stamped)", *sc.StopLossATRMult),
+			Explicit: explicit["stop_loss_atr_mult"],
+		}
+	}
+	if sc.StopLossATRRegime != nil && !sc.StopLossATRRegime.IsZero() {
+		return stopLossResolution{
+			Source:   "stop_loss_atr_regime",
+			Value:    fmt.Sprintf("regime-aware fixed ATR (deferred until EntryATR + %s stamped)", regimeClassifierKey),
+			Explicit: explicit["stop_loss_atr_regime"],
+			Detail:   formatRegimeATRInspectDetail("stop_loss_atr_regime", *sc.StopLossATRRegime, explicit["stop_loss_atr_regime"]),
+		}
+	}
+	if sc.TrailingStopATRRegime != nil && !sc.TrailingStopATRRegime.IsZero() {
+		return stopLossResolution{
+			Source:   "trailing_stop_atr_regime",
+			Value:    fmt.Sprintf("regime-aware trailing ATR (deferred until EntryATR + %s stamped)", regimeClassifierKey),
+			Explicit: explicit["trailing_stop_atr_regime"],
+			Detail:   formatRegimeATRInspectDetail("trailing_stop_atr_regime", *sc.TrailingStopATRRegime, explicit["trailing_stop_atr_regime"]),
+		}
+	}
+	if sc.TrailingStopPct != nil {
+		if *sc.TrailingStopPct > 0 {
+			return stopLossResolution{
+				Source:   "trailing_stop_pct",
+				Value:    fmt.Sprintf("%g%% trailing", *sc.TrailingStopPct),
+				Explicit: explicit["trailing_stop_pct"],
+				PriceTag: *sc.TrailingStopPct,
+			}
+		}
+		return stopLossResolution{Source: "trailing_stop_pct", Value: "disabled (explicit 0)", Explicit: true}
+	}
+	if sc.StopLossPct != nil {
+		if *sc.StopLossPct > 0 {
+			return stopLossResolution{
+				Source:   "stop_loss_pct",
+				Value:    fmt.Sprintf("%g%% from entry", *sc.StopLossPct),
+				Explicit: explicit["stop_loss_pct"],
+				PriceTag: *sc.StopLossPct,
+			}
+		}
+		return stopLossResolution{Source: "stop_loss_pct", Value: "disabled (explicit 0)", Explicit: true}
+	}
+	if sc.StopLossMarginPct != nil {
+		if *sc.StopLossMarginPct > 0 && sc.Leverage > 0 {
+			derived := *sc.StopLossMarginPct / sc.Leverage
+			return stopLossResolution{
+				Source:   "stop_loss_margin_pct",
+				Value:    fmt.Sprintf("%g%% margin → %.3g%% from entry (÷ leverage %g)", *sc.StopLossMarginPct, derived, sc.Leverage),
+				Explicit: explicit["stop_loss_margin_pct"],
+				PriceTag: derived,
+			}
+		}
+		return stopLossResolution{Source: "stop_loss_margin_pct", Value: "disabled (explicit 0 or zero leverage)", Explicit: true}
+	}
+	// All five nil — only reachable when DefaultStopLossATRMult was explicitly
+	// disabled (=0). Falls back to MaxDrawdownPct (capped). LoadConfig should
+	// have filled stop_loss_atr_mult otherwise.
+	if sc.MaxDrawdownPct > 0 {
+		v := sc.MaxDrawdownPct
+		if v > MaxAutoStopLossPct {
+			v = MaxAutoStopLossPct
+		}
+		return stopLossResolution{
+			Source:   "max_drawdown_pct (fallback)",
+			Value:    fmt.Sprintf("%g%% from entry (capped at %g%%)", v, MaxAutoStopLossPct),
+			Explicit: false,
+			PriceTag: v,
+		}
+	}
+	return stopLossResolution{Source: "none", Value: "no exchange-side stop"}
+}
+
+// tpResolution summarizes which close ref owns the take-profit logic and its
+// resolved tier shape. Returns ok=false when no tiered_tp_atr* close evaluator
+// is wired.
+type tpResolution struct {
+	OK          bool
+	CloseIndex  int
+	CloseName   string
+	RegimeTP    bool // tiered_tp_atr_regime or tiered_tp_atr_live_regime
+	Tiers       []hlProtectionTier
+	TiersFrom   string // "explicit on close ref" | "default (from registry)"
+	DetailLines []string
+	TierCount   int
+}
+
+func resolveTP(sc StrategyConfig, explicit map[string]bool) tpResolution {
+	res := tpResolution{}
+	for i, ref := range sc.CloseStrategies {
+		n := strings.ToLower(strings.TrimSpace(ref.Name))
+		if !isTieredTPATRCloseName(n) {
+			continue
+		}
+		res.OK = true
+		res.CloseIndex = i
+		res.CloseName = ref.Name
+		_, hasTiers := ref.Params["tiers"]
+		useDefaults := false
+		if ud, ok := ref.Params["use_defaults"].(bool); ok && ud {
+			useDefaults = true
+		}
+		switch n {
+		case "tiered_tp_atr_regime", "tiered_tp_atr_live_regime":
+			res.RegimeTP = true
+			res.DetailLines = formatInspectRegimeTPDetailLines(ref.Name, ref, hasTiers, useDefaults, explicit["close_strategies"])
+			if tiers := strategyTPTiersForRegime(sc, canonicalTrendRegimeLabels[0]); len(tiers) > 0 {
+				res.Tiers = tiers
+			}
+			res.TierCount = inferRegimeTPTierCount(ref, hasTiers, useDefaults)
+			switch {
+			case hasTiers:
+				res.TiersFrom = "explicit tier list on close ref"
+			case useDefaults:
+				res.TiersFrom = "fleet baseline (use_defaults)"
+			default:
+				res.TiersFrom = "incomplete (needs tiers or use_defaults:true)"
+			}
+		default:
+			res.Tiers = strategyTPTiers(sc)
+			res.TierCount = len(res.Tiers)
+			if hasTiers {
+				res.TiersFrom = "explicit on close ref"
+			} else {
+				res.TiersFrom = "default (canonical [1×@50%, 2×@100%])"
+			}
+		}
+		return res
+	}
+	return res
+}
+
+func inferRegimeTPTierCount(ref StrategyRef, hasTiers, useDefaults bool) int {
+	if hasTiers {
+		if raw, ok := ref.Params["tiers"]; ok {
+			if items, ok := raw.([]interface{}); ok {
+				return len(items)
+			}
+		}
+	}
+	if useDefaults {
+		return len(InspectRegimeTPFleetDefaultBlocks())
+	}
+	return 0
+}
+
+func formatRegimeATRInspectDetail(field string, block RegimeATRBlock, operatorExplicit bool) []string {
+	tag := explicitTag(operatorExplicit)
+	if block.UseDefaults {
+		return []string{fmt.Sprintf(
+			"%s: %s (from use_defaults baseline, classifier=%s)%s",
+			field, summarizeRegimeATRBlockATRs(block.TrendRegime), regimeClassifierKey, tag,
+		)}
+	}
+	labels := sortedTrendRegimeLabels(block.TrendRegime)
+	out := make([]string, 0, len(labels))
+	for _, label := range labels {
+		e := block.TrendRegime[label]
+		out = append(out, fmt.Sprintf(
+			"%s: %g×ATR (from %s.%s.%s.atr)%s",
+			field, e.ATR, field, regimeClassifierKey, label, tag,
+		))
+	}
+	return out
+}
+
+func summarizeRegimeATRBlockATRs(m map[string]RegimeATREntry) string {
+	labels := sortedTrendRegimeLabels(m)
+	parts := make([]string, 0, len(labels))
+	for _, label := range labels {
+		parts = append(parts, fmt.Sprintf("%s=%g×", label, m[label].ATR))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func sortedTrendRegimeLabels(m map[string]RegimeATREntry) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func formatInspectRegimeTPDetailLines(closeName string, ref StrategyRef, hasTiers, useDefaults, closeExplicit bool) []string {
+	tag := explicitTag(closeExplicit)
+	if !hasTiers {
+		if !useDefaults {
+			return []string{fmt.Sprintf(
+				"%s: incomplete regime TP config (needs tiers or use_defaults:true)%s",
+				closeName, tag,
+			)}
+		}
+		blocks := InspectRegimeTPFleetDefaultBlocks()
+		specs := make([]regimeTierSpec, len(blocks))
+		for i, b := range blocks {
+			specs[i] = regimeTierSpec{Block: b}
+		}
+		return summarizeInspectRegimeTPSpecs(closeName, specs, tag)
+	}
+	// LoadConfig + validateRegimeATRConfig already rejected malformed tier JSON;
+	// re-parse here is defense-in-depth for inspect-only paths, not a hot path.
+	specs, errs := parseRegimeTPTiers(ref.Params["tiers"], closeName+".params")
+	if len(errs) > 0 || len(specs) == 0 {
+		return []string{fmt.Sprintf("%s: regime tiers: parse error — fix config (%v)", closeName, errs)}
+	}
+	return summarizeInspectRegimeTPSpecs(closeName, specs, tag)
+}
+
+func summarizeInspectRegimeTPSpecs(closeName string, specs []regimeTierSpec, closeExplicitTag string) []string {
+	out := make([]string, 0, len(specs))
+	for idx, spec := range specs {
+		prov := inspectRegimeTPTierProvenance(spec.Block, closeExplicitTag)
+		out = append(out, fmt.Sprintf("%s tier[%d]: %s%s", closeName, idx, summarizeRegimeTierSpecInspect(spec), prov))
+	}
+	return out
+}
+
+func summarizeRegimeTierSpecInspect(spec regimeTierSpec) string {
+	labels := sortedTrendRegimeLabels(spec.Block.TrendRegime)
+	parts := make([]string, 0, len(labels))
+	for _, label := range labels {
+		e, ok := spec.Block.TrendRegime[label]
+		if !ok {
+			continue
+		}
+		frac := 0.0
+		switch {
+		case spec.HasTierCloseFraction:
+			frac = spec.TierCloseFraction
+		case e.HasCloseFrac:
+			frac = e.CloseFraction
+		}
+		if frac <= 0 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%g×@%g%%", label, e.ATR, frac*100))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func inspectRegimeTPTierProvenance(block RegimeATRBlock, closeExplicitTag string) string {
+	if block.UseDefaults {
+		return fmt.Sprintf(" (from use_defaults baseline, classifier=%s)%s", regimeClassifierKey, closeExplicitTag)
+	}
+	return fmt.Sprintf(" (explicit %s per label)%s", regimeClassifierKey, closeExplicitTag)
+}
+
+// formatStrategyInspection renders the multi-line human-facing inspect output
+// for one strategy. Splitting from runInspect lets tests assert the formatter
+// independently of os.Args / file IO, and lets the startup logger reuse the
+// one-line summary helper below.
+func formatStrategyInspection(sc StrategyConfig, explicit map[string]bool, cfg *Config) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "strategy %s\n", sc.ID)
+	fmt.Fprintf(&b, "  type:                %s\n", sc.Type)
+	fmt.Fprintf(&b, "  platform:            %s%s\n", sc.Platform, markIfDefault(explicit, "platform"))
+	if sc.Symbol != "" {
+		fmt.Fprintf(&b, "  symbol:              %s\n", sc.Symbol)
+	}
+	if sc.Timeframe != "" {
+		fmt.Fprintf(&b, "  timeframe:           %s\n", sc.Timeframe)
+	}
+	fmt.Fprintf(&b, "  script:              %s%s\n", sc.Script, markIfDefault(explicit, "script"))
+	if len(sc.Args) > 0 {
+		fmt.Fprintf(&b, "  args:                %v\n", sc.Args)
+	}
+
+	fmt.Fprintf(&b, "  open_strategy:       %s%s\n", strategyRefDisplayName(sc.OpenStrategy), markIfDefault(explicit, "open_strategy"))
+	if len(sc.OpenStrategy.Params) > 0 {
+		fmt.Fprintf(&b, "    params:            %s\n", stableParamSummary(sc.OpenStrategy.Params))
+	}
+	fmt.Fprintf(&b, "  close_strategies:    %s%s\n", formatCloseStrategyList(sc.CloseStrategies), markIfDefault(explicit, "close_strategies"))
+	for i, ref := range sc.CloseStrategies {
+		if len(ref.Params) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "    [%d] %s params: %s\n", i, ref.Name, stableParamSummary(ref.Params))
+	}
+
+	if sc.Type == "perps" || sc.Type == "manual" {
+		fmt.Fprintf(&b, "  direction:           %s (%s)\n", EffectiveDirection(sc), directionProvenance(sc, explicit))
+		fmt.Fprintf(&b, "  leverage:            %g%s\n", EffectiveExchangeLeverage(sc), markIfDefault(explicit, "leverage"))
+		fmt.Fprintf(&b, "  sizing_leverage:     %g%s\n", EffectiveSizingLeverage(sc), sizingLeverageProvenance(sc, explicit))
+		if m := EffectiveMarginPerTradeUSD(sc); m > 0 {
+			fmt.Fprintf(&b, "  margin_per_trade:    $%.2f%s\n", m, markIfDefault(explicit, "margin_per_trade_usd"))
+		}
+		if sc.MarginMode != "" {
+			fmt.Fprintf(&b, "  margin_mode:         %s%s\n", sc.MarginMode, markIfDefault(explicit, "margin_mode"))
+		}
+	}
+
+	if sc.Platform == "hyperliquid" && (sc.Type == "perps" || sc.Type == "manual") {
+		sl := resolveStopLoss(sc, explicit)
+		fmt.Fprintf(&b, "  stop_loss:\n")
+		fmt.Fprintf(&b, "    source:            %s%s\n", sl.Source, explicitTag(sl.Explicit))
+		fmt.Fprintf(&b, "    value:             %s\n", sl.Value)
+		for _, line := range sl.Detail {
+			fmt.Fprintf(&b, "%s%s\n", inspectHLDetailIndent, line)
+		}
+
+		tp := resolveTP(sc, explicit)
+		fmt.Fprintf(&b, "  take_profit:\n")
+		if !tp.OK {
+			fmt.Fprintf(&b, "    source:            none (no tiered_tp_atr* in close_strategies)\n")
+		} else {
+			fmt.Fprintf(&b, "    source:            close_strategies[%d] %s\n", tp.CloseIndex, tp.CloseName)
+			for _, line := range tp.DetailLines {
+				fmt.Fprintf(&b, "    %s\n", line)
+			}
+			if tp.RegimeTP && len(tp.Tiers) > 0 {
+				fmt.Fprintf(&b, "    tiers (example: %s=%s): %s — %s\n", regimeClassifierKey, canonicalTrendRegimeLabels[0], formatTiers(tp.Tiers), tp.TiersFrom)
+			} else {
+				fmt.Fprintf(&b, "    tiers:             %s — %s\n", formatTiers(tp.Tiers), tp.TiersFrom)
+			}
+		}
+	}
+
+	fmt.Fprintf(&b, "  max_drawdown_pct:    %g%s\n", sc.MaxDrawdownPct, markIfDefault(explicit, "max_drawdown_pct"))
+	if sc.IntervalSeconds > 0 {
+		fmt.Fprintf(&b, "  interval_seconds:    %d\n", sc.IntervalSeconds)
+	} else if cfg != nil {
+		fmt.Fprintf(&b, "  interval_seconds:    %d (inherited from global)\n", cfg.IntervalSeconds)
+	}
+	if len(sc.AllowedRegimes) > 0 {
+		fmt.Fprintf(&b, "  allowed_regimes:     %v\n", sc.AllowedRegimes)
+	}
+	if sc.HTFFilter {
+		fmt.Fprintf(&b, "  htf_filter:          true\n")
+	}
+	if sc.ThetaHarvest != nil {
+		fmt.Fprintf(&b, "  theta_harvest:       enabled=%v profit=%g%% stop=%g%% min_dte=%g%s\n",
+			sc.ThetaHarvest.Enabled, sc.ThetaHarvest.ProfitTargetPct, sc.ThetaHarvest.StopLossPct, sc.ThetaHarvest.MinDTEClose,
+			markIfDefault(explicit, "theta_harvest"))
+	}
+	return b.String()
+}
+
+// formatStrategySummaryLine compresses the effective resolution into one line
+// for startup logging — meant to be the operator's "did my close/SL config
+// actually land?" sanity check the moment the daemon boots (#704 suggestion 2).
+func formatStrategySummaryLine(sc StrategyConfig, explicit map[string]bool) string {
+	parts := []string{fmt.Sprintf("type=%s", sc.Type)}
+	if sc.OpenStrategy.Name != "" {
+		parts = append(parts, fmt.Sprintf("open=%s", sc.OpenStrategy.Name))
+	}
+	if len(sc.CloseStrategies) > 0 {
+		names := make([]string, 0, len(sc.CloseStrategies))
+		for _, ref := range sc.CloseStrategies {
+			names = append(names, ref.Name)
+		}
+		parts = append(parts, fmt.Sprintf("close=[%s]", strings.Join(names, ",")))
+	} else {
+		parts = append(parts, "close=open-as-close")
+	}
+	if sc.Platform == "hyperliquid" && (sc.Type == "perps" || sc.Type == "manual") {
+		sl := resolveStopLoss(sc, explicit)
+		parts = append(parts, fmt.Sprintf("sl=%s%s", sl.Source, explicitTag(sl.Explicit)))
+		tp := resolveTP(sc, explicit)
+		if tp.OK {
+			n := tp.TierCount
+			if n <= 0 {
+				n = len(tp.Tiers)
+			}
+			parts = append(parts, fmt.Sprintf("tp=%s[%d-tier]", tp.CloseName, n))
+		} else {
+			parts = append(parts, "tp=none")
+		}
+	}
+	return fmt.Sprintf("[config] %s: %s", sc.ID, strings.Join(parts, " "))
+}
+
+// buildStrategyInspectionJSON mirrors formatStrategyInspection in
+// machine-readable form. Keeps the same provenance info so external tools
+// (dashboards, audit scripts) can spot "field is at the default" cases.
+func buildStrategyInspectionJSON(sc StrategyConfig, explicit map[string]bool, cfg *Config) map[string]interface{} {
+	if explicit == nil {
+		explicit = map[string]bool{}
+	}
+	closeRefs := make([]map[string]interface{}, 0, len(sc.CloseStrategies))
+	for _, ref := range sc.CloseStrategies {
+		closeRefs = append(closeRefs, map[string]interface{}{
+			"name":   ref.Name,
+			"params": ref.Params,
+		})
+	}
+	out := map[string]interface{}{
+		"id":       sc.ID,
+		"type":     sc.Type,
+		"platform": sc.Platform,
+		"open_strategy": map[string]interface{}{
+			"name":     sc.OpenStrategy.Name,
+			"params":   sc.OpenStrategy.Params,
+			"explicit": explicit["open_strategy"],
+		},
+		"close_strategies":          closeRefs,
+		"close_strategies_explicit": explicit["close_strategies"],
+		"max_drawdown_pct":          sc.MaxDrawdownPct,
+		"max_drawdown_pct_explicit": explicit["max_drawdown_pct"],
+	}
+	if sc.Type == "perps" || sc.Type == "manual" {
+		out["direction"] = EffectiveDirection(sc)
+		out["leverage"] = EffectiveExchangeLeverage(sc)
+		out["sizing_leverage"] = EffectiveSizingLeverage(sc)
+		out["margin_mode"] = sc.MarginMode
+	}
+	if sc.Platform == "hyperliquid" && (sc.Type == "perps" || sc.Type == "manual") {
+		sl := resolveStopLoss(sc, explicit)
+		slMap := map[string]interface{}{
+			"source":   sl.Source,
+			"value":    sl.Value,
+			"explicit": sl.Explicit,
+		}
+		if len(sl.Detail) > 0 {
+			slMap["detail"] = sl.Detail
+		}
+		out["stop_loss"] = slMap
+		tp := resolveTP(sc, explicit)
+		tpMap := map[string]interface{}{"configured": tp.OK}
+		if tp.OK {
+			tiers := make([]map[string]interface{}, len(tp.Tiers))
+			for i, t := range tp.Tiers {
+				tiers[i] = map[string]interface{}{"atr_multiple": t.Multiple, "fraction": t.Fraction}
+			}
+			tpMap["close_index"] = tp.CloseIndex
+			tpMap["close_name"] = tp.CloseName
+			tpMap["tiers"] = tiers
+			tpMap["tiers_source"] = tp.TiersFrom
+			tpMap["tier_count"] = tp.TierCount
+			if len(tp.DetailLines) > 0 {
+				tpMap["detail"] = tp.DetailLines
+			}
+			if tp.RegimeTP && len(tp.Tiers) > 0 {
+				tpMap["example_classifier_label"] = canonicalTrendRegimeLabels[0]
+			}
+		}
+		out["take_profit"] = tpMap
+	}
+	if sc.IntervalSeconds > 0 {
+		out["interval_seconds"] = sc.IntervalSeconds
+		out["interval_seconds_explicit"] = true
+	} else if cfg != nil {
+		out["interval_seconds"] = cfg.IntervalSeconds
+		out["interval_seconds_explicit"] = false
+	}
+	return out
+}
+
+// --- formatting helpers ---
+
+// inspectHLDetailIndent aligns stop_loss continuation lines with the payload
+// column of "    source:" / "    value:" (23 runes). See PR #750 review.
+const inspectHLDetailIndent = "                       "
+
+func markIfDefault(explicit map[string]bool, key string) string {
+	if explicit[key] {
+		return ""
+	}
+	return " (default)"
+}
+
+func explicitTag(explicit bool) string {
+	if explicit {
+		return " (explicit)"
+	}
+	return " (default)"
+}
+
+func strategyRefDisplayName(ref StrategyRef) string {
+	if ref.Name == "" {
+		return "(unset)"
+	}
+	return ref.Name
+}
+
+func formatCloseStrategyList(refs []StrategyRef) string {
+	if len(refs) == 0 {
+		return "[] (falls back to open-as-close)"
+	}
+	names := make([]string, len(refs))
+	for i, r := range refs {
+		names[i] = r.Name
+	}
+	return "[" + strings.Join(names, ", ") + "]"
+}
+
+func formatTiers(tiers []hlProtectionTier) string {
+	if len(tiers) == 0 {
+		return "(none)"
+	}
+	parts := make([]string, len(tiers))
+	for i, t := range tiers {
+		parts[i] = fmt.Sprintf("%g× ATR @ %g%%", t.Multiple, t.Fraction*100)
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// stableParamSummary renders a params map with deterministic key ordering so
+// inspect output is comparable across runs. Lifted instead of using fmt.Sprintf
+// directly because Go map iteration is randomized (CLAUDE.md "Map iteration").
+func stableParamSummary(params map[string]interface{}) string {
+	if len(params) == 0 {
+		return "{}"
+	}
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%v", k, params[k]))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// directionProvenance distinguishes the four ways EffectiveDirection can land
+// on "long"/"short"/"both": explicit direction field, legacy allow_shorts
+// bool, or the implicit "long" default. Surfacing this matters because the
+// v14 migration silently rewrites allow_shorts → direction and operators
+// won't see that on a stale checkout.
+func directionProvenance(sc StrategyConfig, explicit map[string]bool) string {
+	switch {
+	case explicit["direction"]:
+		return "explicit"
+	case explicit["allow_shorts"]:
+		return "legacy allow_shorts (pre-v14)"
+	default:
+		return "default long"
+	}
+}
+
+func sizingLeverageProvenance(sc StrategyConfig, explicit map[string]bool) string {
+	switch {
+	case explicit["sizing_leverage"]:
+		return ""
+	case explicit["leverage"]:
+		return " (inherited from leverage)"
+	default:
+		return " (default)"
+	}
+}
